@@ -149,7 +149,19 @@ class RefundTests(unittest.TestCase):
 
     def test_failed_revoke_is_retried_next_poll(self):
         (since, _), _, _ = self.poll([refund_event(1000)], revoke=MagicMock(side_effect=OSError("db down")))
-        self.assertEqual(since, 999)
+        self.assertEqual(since, 900)  # cursor stays put, the refund is read again
+
+    def test_failed_revoke_does_not_block_later_purchases(self):
+        events = [refund_event(1000), event(1100, session("cs_b")), event(1200, session("cs_c"))]
+        (since, granted), _, _ = self.poll(events, revoke=MagicMock(side_effect=TimeoutError("timed out")))
+        self.assertEqual([r["stripe_session_id"] for r in granted], ["cs_b", "cs_c"])
+        self.assertEqual(since, 999)  # the refund is retried next poll
+
+    def test_failed_revoke_after_successful_events_keeps_cursor_before_it(self):
+        events = [event(1000, session("cs_a")), refund_event(1500), event(1600, session("cs_b"))]
+        (since, granted), _, _ = self.poll(events, revoke=MagicMock(side_effect=TimeoutError("timed out")))
+        self.assertEqual(len(granted), 2)
+        self.assertEqual(since, 1600 - sp.POLL_OVERLAP_SECONDS)  # still before the failed refund (1500)
 
     def test_session_lookup_by_payment_intent(self):
         with patch.object(sp, "_stripe_request", return_value={"data": [{"id": "cs_z"}]}) as req:
