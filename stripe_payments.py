@@ -213,16 +213,21 @@ def poll_once_sync(since_ts: int) -> tuple[int, list[dict]]:
     for the thank-you message).
 
     If a grant or revoke fails, the cursor stays before it so the next poll retries it.
+    A failed revoke does not stop the poll: later purchases are still granted (re-reading
+    them on the retry is harmless, grants are idempotent).
     """
     granted: list[dict] = []
     newest = since_ts
+    retry_from: Optional[int] = None   # cursor before the first failed revoke
     for event in _list_events_sync(since_ts):
         if event.get("type") in REVOKE_EVENT_TYPES:
             try:
                 _revoke_for_event_sync(event)
             except Exception as exc:
-                logger.error("Failed to revoke pack for %s: %s", event.get("id"), exc)
-                return event["created"] - 1, granted
+                logger.error("Failed to revoke pack for %s (will retry): %s", event.get("id"), exc)
+                if retry_from is None:
+                    retry_from = event["created"] - 1
+                continue
             newest = max(newest, event["created"])
             continue
         session = event.get("data", {}).get("object", {})
@@ -236,11 +241,12 @@ def poll_once_sync(since_ts: int) -> tuple[int, list[dict]]:
             inserted = user_quota.grant_pack_sync(row)
         except Exception as exc:
             logger.error("Failed to grant pack for session %s: %s", row["stripe_session_id"], exc)
-            return event["created"] - 1, granted
+            return event["created"] - 1 if retry_from is None else retry_from, granted
         if inserted:
             granted.append({**row, "locale": (session.get("metadata") or {}).get("locale") or "en-US"})
         newest = max(newest, event["created"])
-    return max(since_ts, newest - POLL_OVERLAP_SECONDS), granted
+    next_since = max(since_ts, newest - POLL_OVERLAP_SECONDS)
+    return next_since if retry_from is None else min(next_since, retry_from), granted
 
 
 def initial_since_ts() -> int:
