@@ -10,6 +10,7 @@ the bot's own events and library loggers.
 
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -48,6 +49,48 @@ LOGGER_TAGS = {
     "discord.http": "Discord",
 }
 TAG_WIDTH = 15
+
+# Highlights inside the message text (only when colors are on).
+USER_STYLE = "\033[1;35m"  # bold, same magenta as the "Context Menu" tag
+SUCCESS_STYLE = "\033[1;32m"
+FAILURE_STYLE = "\033[1;31m"
+PROVIDER_STYLES = {
+    "Madlad CTranslate2": "\033[1;38;5;208m",  # orange: our self-hosted model
+    "DeepL": "\033[1;38;2;15;163;224m",
+}
+GOOGLE_BLUE = "\033[1;38;2;66;133;244m"
+GOOGLE_RED = "\033[1;38;2;234;67;53m"
+GOOGLE_YELLOW = "\033[1;38;2;251;188;5m"
+GOOGLE_GREEN = "\033[1;38;2;52;168;83m"
+GOOGLE_LETTER_STYLES = (GOOGLE_BLUE, GOOGLE_RED, GOOGLE_YELLOW, GOOGLE_BLUE, GOOGLE_GREEN, GOOGLE_RED)
+# One pass with alternatives, so highlights never nest (e.g. a username containing "Google").
+HIGHLIGHT_PATTERN = re.compile(
+    r"\b(?P<user_prefix>by|user) (?P<user>[^\s]{1,64}?)(?=[:,.]?(?:\s|$))"
+    r"|(?P<provider>Madlad CTranslate2|DeepL)"
+    r"|(?P<google>\bGoogle\b)"
+    r"|(?P<success>\b(?i:succeeded)\b)"
+    r"|(?P<failure>\b(?i:failed)\b)"
+)
+
+
+def _highlight_match(match: re.Match) -> str:
+    if match.group("user"):
+        return f"{match.group('user_prefix')} {USER_STYLE}{match.group('user')}{RESET}"
+    if match.group("provider"):
+        return f"{PROVIDER_STYLES[match.group('provider')]}{match.group('provider')}{RESET}"
+    if match.group("google"):
+        letters = "".join(
+            f"{style}{letter}" for style, letter in zip(GOOGLE_LETTER_STYLES, match.group("google"))
+        )
+        return f"{letters}{RESET}"
+    if match.group("success"):
+        return f"{SUCCESS_STYLE}{match.group('success')}{RESET}"
+    return f"{FAILURE_STYLE}{match.group('failure')}{RESET}"
+
+
+def highlight_message(message: str) -> str:
+    """Add bold/colored highlights to usernames, providers and outcomes in a log message."""
+    return HIGHLIGHT_PATTERN.sub(_highlight_match, message)
 ERROR_WORDS = ("failed", "error", "exception")
 WARNING_WORDS = ("denied", "refused", "timeout")
 
@@ -95,7 +138,7 @@ class ConsoleFormatter(logging.Formatter):
         tag_color = TAG_COLORS.get(tag, "\033[37m")
         return (
             f"{DIM}{time_text}{RESET}  {level_color}{label}{RESET}  "
-            f"{tag_color}{tag_text}{RESET} {message}"
+            f"{tag_color}{tag_text}{RESET} {highlight_message(message)}"
         )
 
 
