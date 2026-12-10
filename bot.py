@@ -127,6 +127,7 @@ class TranslatorBot(discord.Client):
         self.add_view(TranslateButtonView())
         start_analytics_worker_if_configured()
         start_stripe_poll_worker()
+        start_discord_profile_cleanup_worker()
         hide_unconfigured_commands(self.tree)
         try:
             await self.tree.set_translator(BotCommandTranslator())
@@ -140,6 +141,7 @@ class TranslatorBot(discord.Client):
         await shutdown_heartbeat_worker()
         await shutdown_analytics_worker()
         await shutdown_stripe_poll_worker()
+        await shutdown_discord_profile_cleanup_worker()
         await super().close()
 
 client = TranslatorBot()
@@ -452,6 +454,99 @@ async def is_translation_blocked(
             user_id=user_id,
         ))
         return True
+
+
+# --- Discord profiles (username, display name, avatar) for the dashboard ---
+# The bot saves the public profile of whoever asks for a translation, so the
+# analytics dashboard can show and search users by name. A row is written only
+# when the profile changed or the last write is a day old, so `updated_at` is
+# roughly "last used"; rows unused for DISCORD_PROFILE_RETENTION_DAYS are deleted
+# (privacy notice §1, §4). Table: schema_discord_profiles.sql.
+DISCORD_PROFILE_REWRITE_SECONDS = 24 * 3600
+DISCORD_PROFILE_RETENTION_DAYS = 60
+DISCORD_PROFILE_CLEANUP_INTERVAL_SECONDS = 24 * 3600
+# user_id -> (username, display name, avatar hash) last saved, and when (monotonic)
+discord_profiles_saved: dict[str, tuple[tuple, float]] = {}
+discord_profile_cleanup_task: asyncio.Task | None = None
+
+
+def supabase_is_storage() -> bool:
+    return bool(STORAGE_BACKEND == "supabase" and SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def discord_profile_payload(user) -> dict:
+    avatar = getattr(user, "avatar", None)  # the account's own avatar, not a server one
+    return {
+        "user_id": str(user.id),
+        "username": str(user.name),
+        "display_name": getattr(user, "global_name", None),
+        "avatar_hash": getattr(avatar, "key", None),
+    }
+
+
+def save_discord_profile_to_supabase(payload: dict) -> None:
+    supabase_request(
+        "POST",
+        "discord_profiles",
+        {**payload, "updated_at": datetime.now(timezone.utc).isoformat()},
+        query="?on_conflict=user_id",
+    )
+
+
+async def _save_discord_profile(payload: dict) -> None:
+    try:
+        await asyncio.to_thread(save_discord_profile_to_supabase, payload)
+    except Exception as exc:
+        discord_profiles_saved.pop(payload["user_id"], None)  # try again next time
+        log("Profiles", f"save failed: {normalize_analytics_error_code(exc)}")
+
+
+def remember_discord_profile(user, now_seconds: float | None = None) -> bool:
+    """Save the user's public Discord profile in the background if it changed or
+    was last saved a day ago. Returns True when a save was started."""
+    if not supabase_is_storage() or user is None or getattr(user, "bot", False) or not getattr(user, "name", None):
+        return False
+    payload = discord_profile_payload(user)
+    profile = (payload["username"], payload["display_name"], payload["avatar_hash"])
+    now = time.monotonic() if now_seconds is None else now_seconds
+    saved = discord_profiles_saved.get(payload["user_id"])
+    if saved and saved[0] == profile and now - saved[1] < DISCORD_PROFILE_REWRITE_SECONDS:
+        return False
+    discord_profiles_saved[payload["user_id"]] = (profile, now)
+    asyncio.create_task(_save_discord_profile(payload))
+    return True
+
+
+def delete_stale_discord_profiles(now: datetime | None = None) -> None:
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=DISCORD_PROFILE_RETENTION_DAYS)
+    supabase_request("DELETE", "discord_profiles", query=f"?updated_at=lt.{cutoff.strftime('%Y-%m-%dT%H:%M:%SZ')}")
+
+
+async def _discord_profile_cleanup_worker() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(delete_stale_discord_profiles)
+        except Exception as exc:
+            log("Profiles", f"cleanup failed: {normalize_analytics_error_code(exc)}")
+        await asyncio.sleep(DISCORD_PROFILE_CLEANUP_INTERVAL_SECONDS)
+
+
+def start_discord_profile_cleanup_worker() -> None:
+    global discord_profile_cleanup_task
+    if not supabase_is_storage():
+        return
+    if discord_profile_cleanup_task is None or discord_profile_cleanup_task.done():
+        discord_profile_cleanup_task = asyncio.create_task(_discord_profile_cleanup_worker(), name="discord-profile-cleanup")
+
+
+async def shutdown_discord_profile_cleanup_worker() -> None:
+    global discord_profile_cleanup_task
+    if discord_profile_cleanup_task is None:
+        return
+    discord_profile_cleanup_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await discord_profile_cleanup_task
+    discord_profile_cleanup_task = None
 
 
 def load_supabase_state() -> dict:
@@ -3615,6 +3710,7 @@ class LanguageSelectView(discord.ui.View):
 
     @discord.ui.button(style=discord.ButtonStyle.secondary, label="A → 文", custom_id="translate_lang_button")
     async def translate_lang_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        remember_discord_profile(interaction.user)
         if self.allowed_user_id is not None and interaction.user.id != self.allowed_user_id:
             await send_response(
                 interaction,
@@ -3735,6 +3831,7 @@ class TranslateButtonView(discord.ui.View):
 
     @discord.ui.button(style=discord.ButtonStyle.secondary, label="A → 文", custom_id="translate_button")
     async def translate_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        remember_discord_profile(interaction.user)
         user_id = interaction.user.id
         target_lang = user_languages.get(user_id)
 
@@ -4275,6 +4372,7 @@ async def toggle_translate_button_channel(
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @client.tree.context_menu(name="Translate")
 async def translate_message(interaction: discord.Interaction, message: discord.Message):
+    remember_discord_profile(interaction.user)
     # Code, bot commands, too long, or no real text: explain instead of translating.
     skip_reason = get_skip_reason(message.content)
     if skip_reason is not None:
