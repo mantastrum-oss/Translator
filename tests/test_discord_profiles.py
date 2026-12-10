@@ -1,4 +1,6 @@
+import io
 import sys
+import urllib.error
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +54,19 @@ class DiscordProfileTests(unittest.IsolatedAsyncioTestCase):
             await _drain()
         self.assertNotIn("123", bot.discord_profiles_saved)
 
+    async def test_failed_save_logs_http_status_and_code_only(self):
+        with patch.object(bot, "save_discord_profile_to_supabase", side_effect=_http_error(401, b'{"code":"PGRST301","message":"secret alice"}')), \
+                patch.object(bot, "log") as log:
+            bot.remember_discord_profile(_user(), now_seconds=1000)
+            await _drain()
+        log.assert_called_once_with("Profiles", "save failed: unauthorized http=401 code=PGRST301")
+
+    def test_error_detail_handles_other_errors_and_odd_bodies(self):
+        self.assertEqual(bot.supabase_error_detail(RuntimeError("down")), "")
+        self.assertEqual(bot.supabase_error_detail(_http_error(503, b"<html>")), " http=503")
+        self.assertEqual(bot.supabase_error_detail(_http_error(400, b'{"code":"bad code with spaces"}')), " http=400")
+        self.assertEqual(bot.supabase_error_detail(_http_error(404, b"")), " http=404")
+
     def test_skips_bots_unknown_users_and_json_storage(self):
         self.assertFalse(bot.remember_discord_profile(_user(is_bot=True)))
         self.assertFalse(bot.remember_discord_profile(SimpleNamespace(id=5)))
@@ -78,6 +93,10 @@ class DiscordProfileTests(unittest.IsolatedAsyncioTestCase):
              patch.object(bot, "send_response", new=AsyncMock()):
             await bot.TranslateButtonView().translate_button.callback(interaction)
         remember.assert_called_once_with(interaction.user)
+
+
+def _http_error(status, body):
+    return urllib.error.HTTPError("https://example.supabase.co/rest/v1/discord_profiles", status, "error", {}, io.BytesIO(body))
 
 
 async def _drain():

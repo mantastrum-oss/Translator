@@ -493,12 +493,28 @@ def save_discord_profile_to_supabase(payload: dict) -> None:
     )
 
 
+def supabase_error_detail(exc: Exception) -> str:
+    """' http=401 code=PGRST301' for a Supabase HTTP error, else ''. Logs only
+    codes, never the message or details, which can contain row data."""
+    if not isinstance(exc, urllib.error.HTTPError):
+        return ""
+    detail = f" http={exc.code}"
+    try:
+        body = json.loads(exc.read().decode("utf-8") or "{}")
+    except Exception:
+        body = {}
+    code = body.get("code") if isinstance(body, dict) else None
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_]{1,16}", code):
+        detail += f" code={code}"
+    return detail
+
+
 async def _save_discord_profile(payload: dict) -> None:
     try:
         await asyncio.to_thread(save_discord_profile_to_supabase, payload)
     except Exception as exc:
         discord_profiles_saved.pop(payload["user_id"], None)  # try again next time
-        log("Profiles", f"save failed: {normalize_analytics_error_code(exc)}")
+        log("Profiles", f"save failed: {normalize_analytics_error_code(exc)}{supabase_error_detail(exc)}")
 
 
 def remember_discord_profile(user, now_seconds: float | None = None) -> bool:
@@ -527,7 +543,7 @@ async def _discord_profile_cleanup_worker() -> None:
         try:
             await asyncio.to_thread(delete_stale_discord_profiles)
         except Exception as exc:
-            log("Profiles", f"cleanup failed: {normalize_analytics_error_code(exc)}")
+            log("Profiles", f"cleanup failed: {normalize_analytics_error_code(exc)}{supabase_error_detail(exc)}")
         await asyncio.sleep(DISCORD_PROFILE_CLEANUP_INTERVAL_SECONDS)
 
 
