@@ -565,26 +565,34 @@ async def shutdown_discord_profile_cleanup_worker() -> None:
     discord_profile_cleanup_task = None
 
 
+def supabase_get_all(table: str, columns: str, order: str, page_size: int = 1000) -> list[dict]:
+    """Every row of a table. Supabase returns at most 1000 rows per request, so
+    read in pages (ordered by a unique column, so no row is skipped or repeated)
+    until a page comes back empty."""
+    rows: list[dict] = []
+    while True:
+        page = supabase_request(
+            "GET",
+            table,
+            query=f"?select={columns}&order={order}.asc&limit={page_size}&offset={len(rows)}",
+        )
+        if not page:
+            return rows
+        rows.extend(page)
+
+
 def load_supabase_state() -> dict:
     state = empty_state()
 
-    for row in supabase_request("GET", "user_languages", query="?select=user_id,language_code"):
+    for row in supabase_get_all("user_languages", "user_id,language_code", "user_id"):
         state["user_languages"][int(row["user_id"])] = row["language_code"]
 
-    for row in supabase_request(
-        "GET",
-        "guild_settings",
-        query="?select=guild_id,translate_buttons_enabled",
-    ):
+    for row in supabase_get_all("guild_settings", "guild_id,translate_buttons_enabled", "guild_id"):
         state["settings"]["guild_settings"][str(row["guild_id"])] = bool(
             row["translate_buttons_enabled"]
         )
 
-    for row in supabase_request(
-        "GET",
-        "channel_overrides",
-        query="?select=channel_id,translate_buttons_enabled",
-    ):
+    for row in supabase_get_all("channel_overrides", "channel_id,translate_buttons_enabled", "channel_id"):
         state["settings"]["channel_overrides"][str(row["channel_id"])] = bool(
             row["translate_buttons_enabled"]
         )
